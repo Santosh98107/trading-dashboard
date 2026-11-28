@@ -100,3 +100,50 @@ def test_card_renders_option_section_and_can_be_switched_off():
     st3 = MagicMock(); st3.session_state = {}
     tpu._option_section(st3, "RELIANCE", {}, 100.0)                          # stocks are not covered
     assert not st3.markdown.called
+
+
+# ---------- strike choice and plan-based levels for the paper option trade ----------
+import option_paper as opp
+
+
+def _rows(kind):
+    exp = int(datetime(2026, 12, 1, 15, 30, tzinfo=op.IST).timestamp() * 1000)
+    return [{"segment": "NSE_FO", "instrument_type": kind, "underlying_symbol": "NIFTY", "strike_price": k, "expiry": exp, "lot_size": 65,
+             "instrument_key": f"NSE_FO|{kind}{k}", "trading_symbol": f"NIFTY{k}{kind}"} for k in range(25400, 26001, 50)]
+
+
+def test_pick_contract_default_is_unchanged_and_moneyness_moves_the_right_way():
+    today = date(2026, 11, 29)
+    ce, pe = _rows("CE"), _rows("PE")
+    assert opp.pick_contract(ce, "NIFTY", 25701, "BUY", today=today)["strike"] == 25700
+    assert opp.pick_contract(ce, "NIFTY", 25701, "BUY", today=today, moneyness="ATM")["strike"] == 25700
+    assert opp.pick_contract(ce, "NIFTY", 25701, "BUY", today=today, moneyness="ITM-1")["strike"] == 25650
+    assert opp.pick_contract(ce, "NIFTY", 25701, "BUY", today=today, moneyness="OTM-1")["strike"] == 25750
+    assert opp.pick_contract(ce, "NIFTY", 25701, "BUY", today=today, moneyness="OTM-2")["strike"] == 25800
+    assert opp.pick_contract(pe, "NIFTY", 25701, "SELL", today=today, moneyness="ITM-1")["strike"] == 25750
+    assert opp.pick_contract(pe, "NIFTY", 25701, "SELL", today=today, moneyness="OTM-2")["strike"] == 25600
+
+
+def test_levels_for_contract_anchor_on_real_premium_and_refuse_bad_input():
+    exp = date(2026, 12, 1)
+    lv = op.levels_for_contract("NIFTY", "BUY", 25700, exp, 65, 25701, 25674, [25730, 25745, 25760], 128.0, now=NOW)
+    assert lv and lv["stop_loss"] < 128.0 < lv["target1"] < lv["target2"] < lv["target3"]
+    lv2 = op.levels_for_contract("NIFTY", "BUY", 25700, exp, 65, 25701, 25674, [25730, 25745, 25760], 148.0, now=NOW)
+    assert abs((lv2["target1"] - 148.0) - (lv["target1"] - 128.0)) < 0.05          # same move, shifted onto the real premium
+    pe = op.levels_for_contract("NIFTY", "SELL", 25700, exp, 65, 25701, 25728, [25672, 25658, 25644], 120.0, now=NOW)
+    assert pe and pe["stop_loss"] < 120.0 < pe["target1"]
+    assert op.levels_for_contract("NIFTY", "BUY", 25700, exp, 65, 25701, 25730, [25674, 25660, 25640], 128.0, now=NOW) is None   # wrong side
+    assert op.levels_for_contract("NIFTY", "BUY", 25700, exp, 65, 25701, 25674, [25730, 25745, 25760], 0, now=NOW) is None
+    assert op.levels_for_contract("RELIANCE", "BUY", 100, exp, 1, 100, 99, [101, 102, 103], 5.0, now=NOW) is None
+
+
+def test_index_stop_tags_survive_in_notes_and_the_app_has_the_settings():
+    import re
+    c = opp.pick_contract(_rows("CE"), "NIFTY", 25701, "BUY", today=date(2026, 11, 29))
+    n = opp.make_notes(c, "(index NIFTY 25,701.00, signal BUY) [und=NIFTY] [isl=25674.42] [sd=BUY]")
+    assert opp.key_from_notes(n) and opp.is_option_row(n)
+    assert re.search(r"\[isl=([0-9.]+)\]", n).group(1) == "25674.42" and re.search(r"\[sd=(BUY|SELL)\]", n).group(1) == "BUY"
+    src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    for k in ('key="opt_strike"', 'key="opt_use_plan"', 'key="opt_index_exit"'):
+        assert k in src
+    assert 'moneyness=st.session_state.get("opt_strike", "ATM")' in src

@@ -194,3 +194,31 @@ def underlying_from_symbol(symbol):
     if s.startswith("NIFTY") or s == "^NSEI":
         return "NIFTY"
     return None
+
+
+def levels_for_contract(underlying, side, strike, expiry, lot, entry_index, stop_index, targets_index, ltp, now=None, hold_minutes=30.0, iv=None):
+    """Premium stop / T1-T3 for ONE real contract that is about to be bought, anchored on its REAL premium (`ltp`).
+    The move from the model premium at the index entry to the model premium at each index level is added to the real premium.
+    Returns None if anything is invalid or the levels are not in order (the caller then keeps its own fixed-percent levels)."""
+    try:
+        u = str(underlying).upper()
+        is_call = side == "BUY"
+        ltp = float(ltp)
+        if u not in STEP or ltp <= 0 or len(targets_index) < 3:
+            return None
+        now = now or datetime.now(IST)
+        sigma = float(iv) if iv else IV_DEFAULT[u]
+        t0 = years_to_expiry(expiry, now)
+        t1 = years_to_expiry(expiry, now, max(float(hold_minutes), 0.0))
+        base = bs_price(float(entry_index), float(strike), t0, sigma, is_call)
+
+        def lvl(ix):
+            return max(ltp + bs_price(float(ix), float(strike), t1, sigma, is_call) - base, MIN_PREMIUM)
+        stop = lvl(stop_index)
+        t = [lvl(x) for x in targets_index[:3]]
+        if not (stop < ltp < t[0] < t[1] < t[2]):
+            return None
+        return {"stop_loss": round(stop, 2), "target1": round(t[0], 2), "target2": round(t[1], 2), "target3": round(t[2], 2),
+                "trailing_stop": round(stop, 2), "atr": round(max((ltp - stop) / 1.5, 0.05), 2)}
+    except Exception:
+        return None

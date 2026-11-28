@@ -25,8 +25,12 @@ def _expiry_date(v):
         return None
 
 
-def pick_contract(rows, underlying, spot, signal, today=None):
-    """BUY signal -> nearest-expiry ATM CE, SELL signal -> nearest-expiry ATM PE. None if nothing safe is found."""
+MONEYNESS_STEPS = {"ITM-1": -1, "ATM": 0, "OTM-1": 1, "OTM-2": 2}   # steps away from ATM, positive = out of the money
+
+
+def pick_contract(rows, underlying, spot, signal, today=None, moneyness="ATM"):
+    """BUY signal -> nearest-expiry CE, SELL signal -> nearest-expiry PE. `moneyness` ATM (default, the old behaviour) / ITM-1 / OTM-1 / OTM-2.
+    None if nothing safe is found."""
     u = str(underlying).upper()
     if u not in SEGMENT or not spot or spot <= 0 or signal not in ("BUY", "SELL"):
         return None
@@ -56,6 +60,20 @@ def pick_contract(rows, underlying, spot, signal, today=None):
     exp, dist, strike, lot, r = best
     if dist > spot * 0.02:          # nearest strike more than 2% from spot = wrong / thin data
         return None
+    steps = MONEYNESS_STEPS.get(str(moneyness), 0)
+    if steps:
+        strikes = sorted({c[2] for c in cands if c[0] == first_exp})
+        try:
+            j = strikes.index(strike) + (steps if want == "CE" else -steps)     # CE: ITM = lower strike. PE: ITM = higher strike
+        except ValueError:
+            return None
+        if not 0 <= j < len(strikes):
+            return None
+        strike = strikes[j]
+        pick = [c for c in cands if c[0] == first_exp and c[2] == strike]
+        if not pick:
+            return None
+        exp, dist, strike, lot, r = pick[0]
     return {"instrument_key": str(r["instrument_key"]), "trading_symbol": str(r.get("trading_symbol", "")),
             "strike": strike, "expiry": exp, "lot_size": lot, "type": want, "underlying": u,
             "label": f"{u} {int(strike) if strike == int(strike) else strike} {want} {exp.strftime('%d%b%y').upper()}"}
