@@ -147,3 +147,48 @@ def test_index_stop_tags_survive_in_notes_and_the_app_has_the_settings():
     for k in ('key="opt_strike"', 'key="opt_use_plan"', 'key="opt_index_exit"'):
         assert k in src
     assert 'moneyness=st.session_state.get("opt_strike", "ATM")' in src
+
+
+# ---------- live premium on the card ----------
+def test_live_premium_anchors_each_strike_and_keeps_levels_ordered():
+    base = _buy()
+    strikes = base["strikes"]
+    live = {k: 100.0 + i * 10 for i, k in enumerate(strikes)}
+    r = _buy(live=live)
+    assert r["used_live"] and not base["used_live"]
+    for x in r["rows"]:
+        assert x["live_premium"] == live[x["strike"]]
+        assert abs(x["premium"] - x["live_premium"]) < 0.01                  # plan entry == spot here, so entry premium == live premium
+        assert x["stop_premium"] < x["premium"] < x["t1"] < x["t2"] < x["t3"]
+    part = _buy(live={strikes[1]: 120.0})                                      # only one strike has a quote: others stay on the model
+    assert [x["live_premium"] for x in part["rows"]].count(None) == len(part["rows"]) - 1
+
+
+def test_live_premium_entry_further_away_is_shifted_by_model_move():
+    # plan entry 40 points above spot (a pullback/breakout plan): premium at entry is live + the model move, not the live price itself
+    r = op.option_plan("NIFTY", "BUY", 25600, 25640, 25610, [25670, 25685, 25700], now=NOW, live={25650: 100.0, 25600: 140.0, 25700: 60.0, 25550: 170.0})
+    atm = [x for x in r["rows"] if x["strike"] == 25650][0]
+    assert atm["live_premium"] == 100.0 and atm["premium"] > 100.0
+
+
+def test_card_passes_strikes_to_live_quote_callback_and_survives_its_failure():
+    import trade_plan_ui as tpu
+    from unittest.mock import MagicMock
+    st = MagicMock(); st.session_state = {}
+    st.columns = lambda n: [MagicMock(**{"number_input.return_value": 0.0, "text_input.return_value": ""}) for _ in range(n)]
+    st.tabs = lambda labels: [MagicMock() for _ in labels]
+    plan = {"buy": {"entry": 25700.0, "stop": 25674.0, "targets": [25730.0, 25745.0, 25760.0]}, "sell": {"entry": None}}
+    seen = {}
+
+    def lq(u, side, strikes):
+        seen.update(u=u, side=side, strikes=list(strikes))
+        return {k: {"ltp": 100.0, "expiry": date(2026, 12, 1), "lot": 65} for k in strikes}
+    tpu._option_section(st, "NIFTY", plan, 25700.0, lq)
+    assert seen["u"] == "NIFTY" and seen["side"] == "BUY" and len(seen["strikes"]) == 4 and st.dataframe.called
+    st2 = MagicMock(); st2.session_state = {}
+    st2.columns = st.columns; st2.tabs = st.tabs
+
+    def boom(*a):
+        raise RuntimeError("quote down")
+    tpu._option_section(st2, "NIFTY", plan, 25700.0, boom)                       # falls back to the model, no crash
+    assert st2.dataframe.called

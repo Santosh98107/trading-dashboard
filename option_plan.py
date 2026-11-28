@@ -103,9 +103,10 @@ def _warn(row, dte_days, side_word):
 
 
 def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=None, lot=None, lots=1, iv=None,
-                hold_minutes=30.0, actual_premium=None, rate=RATE):
+                hold_minutes=30.0, actual_premium=None, rate=RATE, live=None):
     """underlying: NIFTY / BANKNIFTY / SENSEX. side: BUY (buy CE) or SELL (buy PE). entry / stop / targets are INDEX levels.
     actual_premium: optional real LTP of the ATM option; if given, ATM levels use it, others are scaled from the model.
+    live: optional {strike: real LTP now}. A strike found here is anchored on its own real premium (model move added to it), which beats `actual_premium`.
     Returns {"available": bool, ...}. Never raises."""
     try:
         u = str(underlying).upper()
@@ -143,7 +144,11 @@ def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=N
             if p0 < MIN_PREMIUM:
                 continue
             shift = 0.0
-            if actual_premium and label == "ATM":
+            live_now = None
+            if live and int(k) in live and live[int(k)] and float(live[int(k)]) > 0:
+                live_now = float(live[int(k)])
+                shift = live_now - bs_price(spot, k, t_entry, sigma, is_call, rate)        # real premium now minus the model premium at today's index
+            elif actual_premium and label == "ATM":
                 shift = float(actual_premium) - p0
             elif actual_premium:
                 atm_k = [kk for ll, kk in ladder if ll == "ATM"][0]
@@ -159,6 +164,7 @@ def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=N
             theta_h = p0r - max(bs_price(entry, k, t_hour, sigma, is_call, rate) + shift, MIN_PREMIUM)
             delta = bs_delta(entry, k, t_entry, sigma, is_call, rate)
             row = {"label": label, "strike": int(k), "type": "CE" if is_call else "PE", "premium": round(p0r, 2), "delta": round(delta, 2),
+                   "live_premium": round(live_now, 2) if live_now else None,
                    "stop_premium": round(ps, 2), "t1": round(pt[0], 2), "t2": round(pt[1], 2), "t3": round(pt[2], 2),
                    "risk_pts": round(risk, 2), "stop_loss_pct": round(risk / p0r * 100.0, 1) if p0r > 0 else None,
                    "rr_t1": round((pt[0] - p0r) / risk, 2) if risk > 0 else None,
@@ -177,7 +183,8 @@ def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=N
         best = max(ok, key=lambda r: r["rr_t1"])["label"] if ok else None
         return {"available": True, "underlying": u, "side": side, "type": "CE" if is_call else "PE", "expiry": expiry, "lot": lot_size,
                 "lots": int(lots), "iv": sigma, "hold_minutes": hold, "dte_days": round(dte_days, 2), "rows": rows, "best": best,
-                "notes": notes, "used_actual_premium": bool(actual_premium)}
+                "notes": notes, "used_actual_premium": bool(actual_premium),
+                "used_live": bool(live) and any(r["live_premium"] for r in rows), "strikes": [r["strike"] for r in rows]}
     except Exception as exc:                       # never break the dashboard
         return {"available": False, "reason": f"Option plan error: {exc}"}
 

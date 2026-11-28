@@ -11,7 +11,7 @@ except Exception:
     opl = None
 
 
-def render(st, selected, timeframe, analysis, data, load_journal=None, log_error=None, clock=None):
+def render(st, selected, timeframe, analysis, data, load_journal=None, log_error=None, clock=None, live_quotes=None):
     """Never raises: any failure is passed to log_error and the card is skipped."""
     if not st.session_state.get("tp_on", True) or not isinstance(data, pd.DataFrame) or data.empty or not isinstance(analysis, dict):
         return
@@ -62,7 +62,7 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
             lv = sorted(plan["levels"].items(), key=lambda t: -t[1])
             st.dataframe(pd.DataFrame([{"Level": n, "Price": round(v, 2), "From price (ATR)": round((v - price) / atr, 2)} for n, v in lv]),
                          use_container_width=True, hide_index=True)
-            _option_section(st, selected, plan, price)
+            _option_section(st, selected, plan, price, live_quotes)
             st.caption("A plan is a preparation, not a prediction. Enter only when price reaches the trigger or the zone, and size the trade by the stop shown. "
                        "Levels come from the app's own support/resistance, last 20 candles, previous day, opening range, VWAP and EMA20.")
     except Exception as exc:
@@ -73,7 +73,7 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                 pass
 
 
-def _option_section(st, selected, plan, price):
+def _option_section(st, selected, plan, price, live_quotes=None):
     """Option premium levels (buy CE / buy PE) for ATM / ITM / OTM, built from the index plan above. Display only."""
     if opl is None or not st.session_state.get("op_on", True):
         return
@@ -100,17 +100,29 @@ def _option_section(st, selected, plan, price):
             if p.get("entry") is None:
                 st.caption("No entry level yet for this side (see the index plan above).")
                 continue
-            r = opl.option_plan(u, side, price, p["entry"], p["stop"], p["targets"], expiry=expiry,
-                                lots=int(st.session_state.get("op_lots", 1)), iv=(float(st.session_state.get("op_iv", 0)) / 100.0) or None,
-                                hold_minutes=float(st.session_state.get("op_hold", 30)), actual_premium=(actual or None))
+            kw = dict(lots=int(st.session_state.get("op_lots", 1)), iv=(float(st.session_state.get("op_iv", 0)) / 100.0) or None,
+                      hold_minutes=float(st.session_state.get("op_hold", 30)), actual_premium=(actual or None))
+            r = opl.option_plan(u, side, price, p["entry"], p["stop"], p["targets"], expiry=expiry, **kw)
+            lq = {}
+            if r.get("available") and callable(live_quotes):
+                try:
+                    lq = live_quotes(u, side, r["strikes"]) or {}
+                except Exception:
+                    lq = {}
+            if lq:                                                  # second pass: anchor every strike on its real premium, with the real expiry and lot
+                first = next(iter(lq.values()))
+                r2 = opl.option_plan(u, side, price, p["entry"], p["stop"], p["targets"], expiry=first.get("expiry") or expiry,
+                                     lot=first.get("lot") or None, live={k: v["ltp"] for k, v in lq.items()}, **kw)
+                if r2.get("available"):
+                    r = r2
             if not r.get("available"):
                 st.caption(r.get("reason", "Option plan not available"))
                 continue
             st.caption(f"{r['type']} | expiry {r['expiry']} ({r['dte_days']:.1f} days) | lot {r['lot']} x {r['lots']} | "
-                       f"{'real premium used' if r['used_actual_premium'] else 'model premium (IV ' + format(r['iv'] * 100, '.0f') + '%)'} | "
+                       f"{'LIVE premium from Upstox' if r.get('used_live') else 'real premium used' if r['used_actual_premium'] else 'model premium (IV ' + format(r['iv'] * 100, '.0f') + '%), no live quote'} | "
                        f"index entry {p['entry']:,.2f}, stop {p['stop']:,.2f}")
             import pandas as _pd
-            st.dataframe(_pd.DataFrame([{"Strike": f"{x['strike']} {x['type']} ({x['label']})", "Premium": x["premium"], "Delta": x["delta"],
+            st.dataframe(_pd.DataFrame([{"Strike": f"{x['strike']} {x['type']} ({x['label']})", "Live now": x.get("live_premium"), "At plan entry": x["premium"], "Delta": x["delta"],
                                           "Stop at": x["stop_premium"], "T1": x["t1"], "T2": x["t2"], "T3": x["t3"],
                                           "Loss % at stop": x["stop_loss_pct"], "T1 reward : risk": x["rr_t1"],
                                           "Theta / hour": x["theta_per_hour"], "Cost / lot Rs": x["cost_per_lot"],
@@ -126,4 +138,8 @@ def _option_section(st, selected, plan, price):
                         (st.warning if "Expiry day" in w else st.caption)(f"{x['label']}: {w}")
             for n in r["notes"]:
                 st.caption(n)
+            if not r.get("used_live"):
+                st.caption("No live option quote: connect Upstox (Settings) to see the current premium of each strike. Until then the premiums are a model estimate.")
+            else:
+                st.caption("'Live now' is the Upstox quote of that strike right now. 'At plan entry' is the premium expected when the index reaches the plan entry.")
             st.caption("Rule: exit when the INDEX hits its stop, even if the premium stop is not reached yet. The premium stop shown is only where the premium is expected to be then.")
