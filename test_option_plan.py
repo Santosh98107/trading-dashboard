@@ -192,3 +192,46 @@ def test_card_passes_strikes_to_live_quote_callback_and_survives_its_failure():
         raise RuntimeError("quote down")
     tpu._option_section(st2, "NIFTY", plan, 25700.0, boom)                       # falls back to the model, no crash
     assert st2.dataframe.called
+
+
+def test_implied_vol_round_trip_and_missing_live_strikes_use_it():
+    S, K, T = 25600.0, 25650.0, 2.0 / 365
+    for iv in (0.10, 0.14, 0.22, 0.35):
+        p = op.bs_price(S, K, T, iv, True)
+        assert abs(op.implied_vol(p, S, K, T, True) - iv) < 1e-4
+    assert op.implied_vol(0.01, S, K, T, True) is None                       # below what the model can produce
+    base = _buy()
+    ks = base["strikes"]
+    # market is pricing 25% vol: live quotes for the first two strikes only
+    t = op.years_to_expiry(base["expiry"], NOW)
+    live = {ks[0]: op.bs_price(25600, ks[0], t, 0.25, True), ks[1]: op.bs_price(25600, ks[1], t, 0.25, True)}
+    r = _buy(live=live)
+    assert abs(r["iv"] - 0.25) < 0.005
+    far = r["rows"][3]
+    assert far["live_premium"] is None
+    assert abs(far["premium"] - op.bs_price(25600, ks[3], t, 0.25, True)) < 0.2     # estimated with the market's volatility, not the 14% default
+    assert far["premium"] > base["rows"][3]["premium"]                              # and so higher than the old default-vol estimate
+    assert any("Volatility taken from the live quotes" in n for n in r["notes"])
+
+
+def test_batch_quote_matches_by_token_then_by_symbol_and_records_debug():
+    import ast, types
+    src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    tree = ast.parse(src)
+    fdef = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_opt_batch_ltp"][0]
+    fdef.decorator_list = []                                                   # run the plain function (st.cache_data is not needed here)
+
+    class Resp:
+        status_code = 200
+        text = ""
+        def json(self):
+            return {"data": {"NSE_FO:NIFTY25DEC25750CE": {"last_price": 169.5, "instrument_token": "NSE_FO|111"},
+                             "NSE_FO:NIFTY25DEC25800CE": {"last_price": 140.0, "instrument_token": "SOMETHING|ELSE"},
+                             "NSE_FO:NIFTY25DEC25850CE": {"last_price": 0, "instrument_token": "NSE_FO|333"}}}
+    ns = {"requests": types.SimpleNamespace(get=lambda *a, **k: Resp()), "upstox_headers": lambda t: {}, "UPSTOX_API_BASE": "http://x",
+          "log_app_error": lambda *a: None, "_OPT_QUOTE_DEBUG": {}}
+    exec(compile(ast.Module(body=[fdef], type_ignores=[]), "app_fn", "exec"), ns)
+    out = ns["_opt_batch_ltp"]("tok", (("NSE_FO|111", "NIFTY25DEC25750CE"), ("NSE_FO|222", "NIFTY25DEC25800CE"), ("NSE_FO|333", "NIFTY25DEC25850CE")))
+    assert out == {"NSE_FO|111": 169.5, "NSE_FO|222": 140.0}                  # 2nd matched by symbol, 3rd has no price
+    d = ns["_OPT_QUOTE_DEBUG"]
+    assert d["status"] == 200 and len(d["reply_tokens"]) == 3 and d["unmatched"][0]["token"] == "NSE_FO|333"

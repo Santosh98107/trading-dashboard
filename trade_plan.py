@@ -15,7 +15,8 @@ import re
 import numpy as np
 import pandas as pd
 
-LOW_ATR_PCT = 0.01                  # ATR under 0.01% of price (about 2.5 NIFTY points) = market closed / flat data: stop and targets would be absurdly tight
+LOW_ATR_PCT = 0.01
+FREEZE_MAX_ATR = 4.0      # a held trigger further than this from the price is dropped and re-anchored                  # ATR under 0.01% of price (about 2.5 NIFTY points) = market closed / flat data: stop and targets would be absurdly tight
 TARGET_R = (2.0, 3.0, 4.0)          # same as the engine's own signals
 UP_NAMES = ("Resistance", "Swing high", "Prev-day high", "Opening-range high")
 DOWN_NAMES = ("Support", "Swing low", "Prev-day low", "Opening-range low")
@@ -115,7 +116,7 @@ def chase_info(df, side, ext_limit=2.0):
     return {"late": late, "extension_atr": ext, "run": run, "text": text}
 
 
-def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_floor_atr, stop_cap_atr, swing_bars):
+def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_floor_atr, stop_cap_atr, swing_bars, forced=None):
     s = 1.0 if side == "BUY" else -1.0
     ahead_names = UP_NAMES if s > 0 else DOWN_NAMES              # levels that must break for a breakout entry
     behind_names = DOWN_NAMES if s > 0 else UP_NAMES
@@ -123,6 +124,8 @@ def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_f
 
     ahead = [(n, v) for n, v in levels.items() if n in ahead_names and s * (v - price) > tiny]
     trig_name, trig_val = (min(ahead, key=lambda t: s * (t[1] - price)) if ahead else (None, None))
+    if forced and s * (float(forced[1]) - price) > tiny and s * (float(forced[1]) - price) <= FREEZE_MAX_ATR * atr:
+        trig_name, trig_val = forced[0], float(forced[1])     # keep the level shown earlier: a rolling level must not run away from the price
     trigger = None if trig_val is None else float(trig_val + s * trigger_buffer_atr * atr)
 
     # pullback zone: nearest dynamic level (VWAP / EMA20) or a level price has already broken (now acting the other way), behind price
@@ -147,7 +150,7 @@ def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_f
 
     entry = trigger if status == "WAITING" else (zone["mid"] if zone else None)
     entry_kind = "breakout" if status == "WAITING" else ("pullback" if zone else None)
-    plan = {"side": side, "status": status, "trigger": trigger, "trigger_level": trig_name, "zone": zone, "in_zone": in_zone,
+    plan = {"side": side, "status": status, "trigger": trigger, "trigger_level": trig_name, "trigger_raw": (float(trig_val) if trig_val is not None else None), "zone": zone, "in_zone": in_zone,
             "extension_atr": float(ext) if np.isfinite(ext) else None, "entry": None, "entry_kind": entry_kind}
 
     if entry is None:
@@ -161,9 +164,7 @@ def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_f
     except Exception:
         swing = entry - s * stop_floor_atr * atr
     stop = (min(swing - 0.1 * atr, entry - stop_floor_atr * atr) if s > 0 else max(swing + 0.1 * atr, entry + stop_floor_atr * atr))
-    structure_stop = float(stop)                                   # where the stop would be if only the swing mattered
     stop = max(stop, entry - stop_cap_atr * atr) if s > 0 else min(stop, entry + stop_cap_atr * atr)
-    capped = bool(abs(stop - structure_stop) > 1e-9)
     risk = abs(entry - stop)
     if not np.isfinite(risk) or risk <= 0:
         plan["note"] = "Could not size a stop."
@@ -172,21 +173,20 @@ def _side_plan(side, price, atr, df, levels, ext_atr, trigger_buffer_atr, stop_f
     in_way = sorted([(n, float(v)) for n, v in levels.items() if n in ahead_names and 0 < s * (v - entry) < s * (targets[0] - entry)],
                     key=lambda t: s * (t[1] - entry))
     plan.update(entry=float(entry), stop=float(stop), risk=float(risk), risk_pct=float(risk / entry * 100.0), targets=targets,
-                rr=list(TARGET_R), levels_in_the_way=in_way, stop_capped=capped, structure_stop=structure_stop)
+                rr=list(TARGET_R), levels_in_the_way=in_way)
     if in_way:
         n0, v0 = in_way[0]
         plan["note"] = f"{n0} at {v0:,.2f} sits only {abs(v0 - entry) / risk:.1f}R from the entry, before T1: room for the first target is limited."
     else:
         plan["note"] = "No known level between entry and T1."
-    if capped:
-        plan["note"] += (f" Stop is capped at {stop_cap_atr:.1f} ATR ({risk:,.2f} pts). The recent swing is farther away ({abs(entry - structure_stop):,.2f} pts), "
-                         "so this stop sits inside the structure and normal noise can reach it.")
     return plan
 
 
 def build_plan(df, timeframe="3m", resistance=None, support=None, or_minutes=15, ext_atr=2.0, trigger_buffer_atr=0.1,
-               stop_floor_atr=0.8, stop_cap_atr=2.0, swing_bars=10, level_bars=20):
-    """Plan for BUY and SELL from the current candles. Never raises."""
+               stop_floor_atr=0.8, stop_cap_atr=2.0, swing_bars=10, level_bars=20, frozen=None):
+    """Plan for BUY and SELL from the current candles. Never raises.
+    frozen: optional {"BUY": (level name, level value), "SELL": (...)} from an earlier call. A WAITING trigger keeps that level while price is still
+    on the near side of it and within FREEZE_MAX_ATR, instead of following the rolling 20-candle high / low."""
     out = {"available": False, "reason": "Not enough candles for a plan"}
     try:
         if df is None or len(df) < 30 or not {"High", "Low", "Close"} <= set(df.columns):
@@ -214,7 +214,7 @@ def build_plan(df, timeframe="3m", resistance=None, support=None, or_minutes=15,
                       stop_floor_atr=stop_floor_atr, stop_cap_atr=stop_cap_atr, swing_bars=swing_bars)
         atr_pct = atr / price * 100.0
         return {"available": True, "price": price, "atr": atr, "atr_pct": atr_pct, "low_vol": bool(atr_pct < LOW_ATR_PCT), "levels": levels,
-                "buy": _side_plan("BUY", **common), "sell": _side_plan("SELL", **common)}
+                "buy": _side_plan("BUY", forced=(frozen or {}).get("BUY"), **common), "sell": _side_plan("SELL", forced=(frozen or {}).get("SELL"), **common)}
     except Exception as exc:
         out["reason"] = f"Trade plan failed: {type(exc).__name__}: {exc}"
         return out

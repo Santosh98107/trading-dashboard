@@ -11,7 +11,7 @@ except Exception:
     opl = None
 
 
-def render(st, selected, timeframe, analysis, data, load_journal=None, log_error=None, clock=None, live_quotes=None):
+def render(st, selected, timeframe, analysis, data, load_journal=None, log_error=None, clock=None, live_quotes=None, live_debug=None):
     """Never raises: any failure is passed to log_error and the card is skipped."""
     if not st.session_state.get("tp_on", True) or not isinstance(data, pd.DataFrame) or data.empty or not isinstance(analysis, dict):
         return
@@ -39,8 +39,33 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
             if age is not None and p0:
                 moved = (price - p0) / p0 * 100.0 * (1 if side == "BUY" else -1)
                 st.caption(f"This page first saw the {side} signal {age:.0f} s ago at {p0:,.2f}; price has moved {moved:+.2f}% in your favour since then.")
-        plan = tpl.build_plan(data, timeframe, resistance=analysis.get("resistance"), support=analysis.get("support"),
-                              or_minutes=int(st.session_state.get("tp_or_minutes", 15)), ext_atr=limit)
+        kw = dict(resistance=analysis.get("resistance"), support=analysis.get("support"),
+                  or_minutes=int(st.session_state.get("tp_or_minutes", 15)), ext_atr=limit)
+        held_note = {}
+        if st.session_state.get("tp_freeze", True):
+            fkey = f"_tp_frozen_{selected}_{timeframe}"
+            try:
+                today = str(pd.Timestamp(data.index[-1]).date())
+            except Exception:
+                today = ""
+            fz = st.session_state.get(fkey) or {}
+            if fz.get("day") != today:
+                fz = {"day": today}
+            plan = tpl.build_plan(data, timeframe, frozen={k: fz[k] for k in ("BUY", "SELL") if k in fz}, **kw)
+            if plan.get("available"):
+                free = tpl.build_plan(data, timeframe, **kw) if any(k in fz for k in ("BUY", "SELL")) else plan
+                for side_key, label in (("buy", "BUY"), ("sell", "SELL")):
+                    p_ = plan[side_key]
+                    if p_["status"] == "WAITING" and p_.get("trigger_raw") is not None:
+                        fz[label] = (p_["trigger_level"], p_["trigger_raw"])
+                        f_ = free.get(side_key, {})
+                        if f_.get("trigger_raw") is not None and abs(f_["trigger_raw"] - p_["trigger_raw"]) > 1e-6:
+                            held_note[label] = (p_["trigger_level"], p_["trigger_raw"], f_["trigger_raw"])
+                    else:
+                        fz.pop(label, None)
+                st.session_state[fkey] = fz
+        else:
+            plan = tpl.build_plan(data, timeframe, **kw)
         with st.expander("🧭 Trade plan: levels prepared before the signal", expanded=True):
             if not plan.get("available"):
                 st.caption(plan.get("reason", "Plan not available"))
@@ -55,6 +80,10 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                 with col:
                     st.markdown(f"**{title}**: {p['status'].replace('_', ' ').title()}")
                     st.write(tpl.plan_text(p, atr, price))
+                    if key.upper() in held_note:
+                        nm, held, live_ = held_note[key.upper()]
+                        st.caption(f"Trigger held at {held:,.2f}. The live rolling {nm} has moved to {live_:,.2f}, but a level that follows the price can never be pre-placed. "
+                                   "It resets when the level is hit, the price moves more than 4 ATR away, or the day changes.")
                     if p.get("note") and p.get("entry") is not None:
                         st.caption(p["note"])
                     if p.get("entry") is not None:
@@ -62,7 +91,7 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
             lv = sorted(plan["levels"].items(), key=lambda t: -t[1])
             st.dataframe(pd.DataFrame([{"Level": n, "Price": round(v, 2), "From price (ATR)": round((v - price) / atr, 2)} for n, v in lv]),
                          use_container_width=True, hide_index=True)
-            _option_section(st, selected, plan, price, live_quotes)
+            _option_section(st, selected, plan, price, live_quotes, live_debug)
             st.caption("A plan is a preparation, not a prediction. Enter only when price reaches the trigger or the zone, and size the trade by the stop shown. "
                        "Levels come from the app's own support/resistance, last 20 candles, previous day, opening range, VWAP and EMA20.")
     except Exception as exc:
@@ -73,7 +102,7 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                 pass
 
 
-def _option_section(st, selected, plan, price, live_quotes=None):
+def _option_section(st, selected, plan, price, live_quotes=None, live_debug=None):
     """Option premium levels (buy CE / buy PE) for ATM / ITM / OTM, built from the index plan above. Display only."""
     if opl is None or not st.session_state.get("op_on", True):
         return
@@ -136,8 +165,22 @@ def _option_section(st, selected, plan, price, live_quotes=None):
                     if w not in seen and (x["label"] in ("ATM", "ITM-1") or "Far OTM" in w):
                         seen.add(w)
                         (st.warning if "Expiry day" in w else st.caption)(f"{x['label']}: {w}")
+            if callable(live_debug) and st.checkbox("Show quote debug (what was asked from Upstox and what came back)", value=False, key=f"op_debug_{u}_{side}"):
+                try:
+                    st.json(live_debug())
+                except Exception:
+                    st.caption("No debug information yet.")
             for n in r["notes"]:
                 st.caption(n)
+            if lq:
+                miss = [x["strike"] for x in r["rows"] if not x.get("live_premium")]
+                if miss:
+                    st.caption(f"No live quote came back for strike(s) {', '.join(str(m) for m in miss)} (Upstox answered for {len(r['rows']) - len(miss)} of {len(r['rows'])}). "
+                               "Those rows are estimated with the volatility implied by the quotes that did arrive. If it keeps happening, check 'option_card_ltp' in the error log.")
+            if expiry is not None and lq:
+                _live_exp = next(iter(lq.values())).get("expiry")
+                if _live_exp and _live_exp != expiry:
+                    st.warning(f"The expiry you typed ({expiry}) is not the nearest live contract ({_live_exp}); the live expiry is used. Clear the expiry box to let the app choose it.")
             if not r.get("used_live"):
                 st.caption("No live option quote: connect Upstox (Settings) to see the current premium of each strike. Until then the premiums are a model estimate.")
             else:

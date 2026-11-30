@@ -204,13 +204,20 @@ def test_sell_text_says_below_and_low_volatility_is_flagged():
     assert tp.build_plan(flat, "3m")["low_vol"] is True
 
 
-def test_stop_cap_is_reported_when_the_swing_is_farther_than_the_cap():
-    idx = pd.date_range("2026-11-26 09:15", periods=40, freq="3min")
-    c = np.full(40, 100.0)
-    lows = c - 1.0; lows[-5] = 90.0                                                 # a deep swing low 10 points away, ATR is 1
-    d = pd.DataFrame({"Open": c, "High": c + 1.0, "Low": lows, "Close": c, "ATR": 1.0, "EMA20": 99.5, "VWAP": 99.0}, index=idx)
-    b = tp.build_plan(d, "3m", resistance=104.0, support=96.0, ext_atr=50)["buy"]
-    assert b["stop_capped"] is True and abs(b["risk"] - 2.0) < 1e-9 and b["structure_stop"] < b["stop"] and "capped" in b["note"]
-    shallow = d.assign(Low=c - 0.5)                                                 # swing 1.7 pts from the 101.1 entry: inside the 2 ATR cap
-    b2 = tp.build_plan(shallow, "3m", resistance=104.0, support=96.0, ext_atr=50)["buy"]
-    assert b2["stop_capped"] is False and "capped" not in b2["note"]
+def test_frozen_trigger_does_not_follow_a_falling_rolling_support():
+    idx = pd.date_range("2026-11-30 09:15", periods=60, freq="min")
+    c = np.r_[np.full(30, 25830.0), np.linspace(25830, 25812, 30)]
+    d = pd.DataFrame({"Open": c, "High": c + 3, "Low": c - 3, "Close": c, "ATR": 23.0, "EMA20": 25819.0, "VWAP": 25800.0}, index=idx)
+    first = tp.build_plan(d, "1m", resistance=25864.7, support=25810.5, ext_atr=50)
+    assert first["sell"]["status"] == "WAITING"
+    held = (first["sell"]["trigger_level"], first["sell"]["trigger_raw"])
+    # a later call where the rolling support has slid down by 12 points: without freezing the trigger moves, with it the old level stays
+    moved = tp.build_plan(d, "1m", resistance=25864.7, support=25790.0, ext_atr=50)
+    kept = tp.build_plan(d, "1m", resistance=25864.7, support=25790.0, ext_atr=50, frozen={"SELL": held})
+    assert first["sell"]["trigger_raw"] == 25810.5 and moved["sell"]["trigger_raw"] < first["sell"]["trigger_raw"] - 0.5
+    assert kept["sell"]["trigger_raw"] == first["sell"]["trigger_raw"] and abs(kept["sell"]["trigger"] - first["sell"]["trigger"]) < 1e-6
+    # price already below the held level -> not used; far away (> 4 ATR) -> dropped
+    below = tp.build_plan(d, "1m", resistance=25864.7, support=25790.0, ext_atr=50, frozen={"SELL": (held[0], 25830.0)})
+    assert below["sell"]["trigger_raw"] != 25830.0
+    far = tp.build_plan(d, "1m", resistance=25864.7, support=25790.0, ext_atr=50, frozen={"SELL": (held[0], 25700.0)})
+    assert far["sell"]["trigger_raw"] != 25700.0
