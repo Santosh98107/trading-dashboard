@@ -47,6 +47,23 @@ def bs_delta(spot, strike, years, sigma, is_call, rate=RATE):
     return _ncdf(d1) if is_call else _ncdf(-d1)
 
 
+def implied_vol(price, spot, strike, years, is_call, rate=RATE):
+    """Volatility that makes the model premium equal a real premium (bisection). None if the price is not reachable by the model."""
+    try:
+        lo, hi = 0.02, 2.5
+        if not (bs_price(spot, strike, years, lo, is_call, rate) <= price <= bs_price(spot, strike, years, hi, is_call, rate)):
+            return None
+        for _ in range(60):
+            mid = (lo + hi) / 2.0
+            if bs_price(spot, strike, years, mid, is_call, rate) < price:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
+    except Exception:
+        return None
+
+
 def _last_weekday_of_month(y, m, weekday):
     d = date(y + (m == 12), (m % 12) + 1, 1) - timedelta(days=1)
     while d.weekday() != weekday:
@@ -138,6 +155,18 @@ def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=N
         t_hour = years_to_expiry(expiry, now, 60.0)
         dte_days = max(0.0, (datetime(expiry.year, expiry.month, expiry.day, 15, 30, tzinfo=IST) - now.astimezone(IST)).total_seconds() / 86400.0)
         ladder = strike_ladder(u, entry, is_call)
+        iv_note = None
+        if live:                              # volatility the market is actually pricing: from the live quotes we have, used for strikes without one
+            ivs = []
+            for _l, _k in ladder:
+                _q = live.get(int(_k))
+                _v = implied_vol(float(_q), spot, _k, t_entry, is_call, rate) if _q and float(_q) > 0 else None
+                if _v:
+                    ivs.append(_v)
+            if ivs:
+                ivs.sort()
+                sigma = ivs[len(ivs) // 2]
+                iv_note = f"Volatility taken from the live quotes: {sigma * 100:.1f}% (not the {IV_DEFAULT[u] * 100:.0f}% default). Strikes without a live quote use it."
         rows = []
         for label, k in ladder:
             p0 = bs_price(entry, k, t_entry, sigma, is_call, rate)
@@ -183,7 +212,7 @@ def option_plan(underlying, side, spot, entry, stop, targets, now=None, expiry=N
         best = max(ok, key=lambda r: r["rr_t1"])["label"] if ok else None
         return {"available": True, "underlying": u, "side": side, "type": "CE" if is_call else "PE", "expiry": expiry, "lot": lot_size,
                 "lots": int(lots), "iv": sigma, "hold_minutes": hold, "dte_days": round(dte_days, 2), "rows": rows, "best": best,
-                "notes": notes, "used_actual_premium": bool(actual_premium),
+                "notes": notes + ([iv_note] if iv_note else []), "used_actual_premium": bool(actual_premium),
                 "used_live": bool(live) and any(r["live_premium"] for r in rows), "strikes": [r["strike"] for r in rows]}
     except Exception as exc:                       # never break the dashboard
         return {"available": False, "reason": f"Option plan error: {exc}"}

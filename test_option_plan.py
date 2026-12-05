@@ -235,3 +235,32 @@ def test_batch_quote_matches_by_token_then_by_symbol_and_records_debug():
     assert out == {"NSE_FO|111": 169.5, "NSE_FO|222": 140.0}                  # 2nd matched by symbol, 3rd has no price
     d = ns["_OPT_QUOTE_DEBUG"]
     assert d["status"] == 200 and len(d["reply_tokens"]) == 3 and d["unmatched"][0]["token"] == "NSE_FO|333"
+
+
+def test_buy_now_table_appears_only_between_stop_and_t1_and_uses_live_price():
+    import trade_plan_ui as tpu
+    from unittest.mock import MagicMock
+    p = {"entry": 25720.0, "stop": 25690.0, "targets": [25780.0, 25800.0, 25820.0]}
+    kw = dict(lots=1, iv=None, hold_minutes=30, actual_premium=None)
+    st = MagicMock()
+    tpu._buy_now_table(st, op, "NIFTY", "BUY", p, 25735.0, kw, None, None, None)           # between stop and T1: shown
+    assert st.dataframe.called
+    st2 = MagicMock()
+    tpu._buy_now_table(st2, op, "NIFTY", "BUY", p, 25800.0, kw, None, None, None)          # already beyond T1: not shown
+    assert not st2.dataframe.called
+    st3 = MagicMock()
+    tpu._buy_now_table(st3, op, "NIFTY", "BUY", p, 25680.0, kw, None, None, None)          # already beyond the stop: not shown
+    assert not st3.dataframe.called
+    seen = {}
+
+    def lq(u, side, strikes):
+        seen["strikes"] = list(strikes)
+        return {k: {"ltp": 100.0 + i, "expiry": date(2026, 12, 8), "lot": 65} for i, k in enumerate(strikes)}
+    st4 = MagicMock()
+    tpu._buy_now_table(st4, op, "NIFTY", "BUY", p, 25735.0, kw, None, lq, None)
+    rows = st4.dataframe.call_args[0][0]
+    assert list(rows["Buy at (now)"])[:2] == [100.0, 101.0] and "strikes" in seen         # the live premium IS the buy price now
+    sp = {"entry": 25690.0, "stop": 25720.0, "targets": [25630.0, 25610.0, 25590.0]}
+    st5 = MagicMock()
+    tpu._buy_now_table(st5, op, "NIFTY", "SELL", sp, 25705.0, kw, None, None, None)
+    assert st5.dataframe.called

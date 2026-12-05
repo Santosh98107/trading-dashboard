@@ -16,6 +16,8 @@ import numpy as np
 import pandas as pd
 
 LOW_ATR_PCT = 0.01
+LOCK_AWAY_ATR = 4.0      # a locked plan is dropped when price is this far from its entry on the wrong side
+LOCK_MISS_ATR = 1.5      # breakout entry passed by more than this: the entry is missed
 FREEZE_MAX_ATR = 4.0      # a held trigger further than this from the price is dropped and re-anchored                  # ATR under 0.01% of price (about 2.5 NIFTY points) = market closed / flat data: stop and targets would be absurdly tight
 TARGET_R = (2.0, 3.0, 4.0)          # same as the engine's own signals
 UP_NAMES = ("Resistance", "Swing high", "Prev-day high", "Opening-range high")
@@ -287,3 +289,42 @@ def flip_alerts(open_rows, symbol, signal_text):
             out.append({"level": "error", "text": f"Open {side} on {label}, but the live signal is now {sig}. The engine has turned against this trade. "
                                                   "Review it now (nothing is exited automatically)."})
     return out
+
+
+def lock_state(plan, price, atr, close=None):
+    """State of a LOCKED plan against the live price. Returns (state, text, release).
+    state: WAITING / ENTER_NOW / PASSED / BELOW_ZONE / VOID / TARGET1 / MISSED / STALE. release=True means the lock should be dropped and a fresh plan taken.
+    Pure and never raises (on any problem: WAITING, keep the lock)."""
+    try:
+        side = plan["side"]
+        s = 1.0 if side == "BUY" else -1.0
+        entry, stop, t1 = float(plan["entry"]), float(plan["stop"]), float(plan["targets"][0])
+        close = float(close) if close is not None else float(price)
+        if s * (close - stop) < 0:
+            return "VOID", f"Plan cancelled: price closed beyond the stop {stop:,.2f}. A new plan has been taken.", True
+        if s * (price - t1) >= 0:
+            return "TARGET1", f"Target 1 {t1:,.2f} was reached. This plan is finished; a new plan has been taken.", True
+        if s * (price - entry) > LOCK_AWAY_ATR * atr:
+            return "STALE", f"Price ran more than {LOCK_AWAY_ATR:.0f} ATR beyond the old entry {entry:,.2f}. That plan is stale; a new plan has been taken.", True
+        if plan.get("status") == "WAITING" and plan.get("trigger") is not None:
+            d = s * (price - float(plan["trigger"])) / atr
+            if d < -LOCK_AWAY_ATR:
+                return "STALE", f"Price moved more than {LOCK_AWAY_ATR:.0f} ATR away from the trigger {plan['trigger']:,.2f}. A new plan has been taken.", True
+            if d < 0:
+                return "WAITING", f"Waiting: {abs(d):.1f} ATR to the trigger. Enter only when price {'rises above' if s > 0 else 'falls below'} {plan['trigger']:,.2f}.", False
+            if d <= 0.5:
+                return "ENTER_NOW", f"Trigger {plan['trigger']:,.2f} was just crossed ({d:.1f} ATR). The entry is live now, size the trade by the stop.", False
+            if d <= LOCK_MISS_ATR:
+                return "PASSED", f"Trigger crossed {d:.1f} ATR ago. Entering now is a small chase: the stop is farther than planned. Better to wait for a pullback.", False
+            return "MISSED", f"Entry missed: price is {d:.1f} ATR beyond the trigger. Skip it; a new plan has been taken.", True
+        z = plan.get("zone")
+        if z:
+            if z["low"] - 0.1 * atr <= price <= z["high"] + 0.1 * atr:
+                return "ENTER_NOW", f"Price is inside the entry zone {z['low']:,.2f} - {z['high']:,.2f} now.", False
+            if s * (price - (z["high"] if s > 0 else z["low"])) > 0:
+                d = abs(price - (z["high"] if s > 0 else z["low"])) / atr
+                return "WAITING", f"Waiting for the {'pullback' if s > 0 else 'bounce'}: {d:.1f} ATR to the zone {z['low']:,.2f} - {z['high']:,.2f}.", False
+            return "BELOW_ZONE", "Price went through the entry zone toward the stop without a clean entry. Do not enter here; wait for the plan to cancel or a new setup.", False
+        return "WAITING", "Waiting for the plan level.", False
+    except Exception:
+        return "WAITING", "", False

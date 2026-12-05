@@ -221,3 +221,60 @@ def test_frozen_trigger_does_not_follow_a_falling_rolling_support():
     assert below["sell"]["trigger_raw"] != 25830.0
     far = tp.build_plan(d, "1m", resistance=25864.7, support=25790.0, ext_atr=50, frozen={"SELL": (held[0], 25700.0)})
     assert far["sell"]["trigger_raw"] != 25700.0
+
+
+def _locked(side="BUY", status="WAITING"):
+    s = 1 if side == "BUY" else -1
+    return {"side": side, "status": status, "trigger": 100.0, "entry": 100.0, "stop": 100.0 - s * 2.0, "targets": [100 + s * 4, 100 + s * 6, 100 + s * 8],
+            "zone": {"name": "EMA20", "low": 99.0, "high": 100.0, "mid": 99.5} if side == "BUY" else {"name": "EMA20", "low": 100.0, "high": 101.0, "mid": 100.5}}
+
+
+def test_lock_state_waiting_enter_passed_missed_for_buy_and_sell():
+    atr = 1.0
+    b = _locked("BUY")
+    assert tp.lock_state(b, 98.0, atr)[:1] == ("WAITING",) and tp.lock_state(b, 100.3, atr)[0] == "ENTER_NOW"
+    assert tp.lock_state(b, 101.0, atr)[0] == "PASSED" and tp.lock_state(b, 101.8, atr)[:3][0] == "MISSED" and tp.lock_state(b, 101.8, atr)[2]
+    sl = _locked("SELL")
+    assert tp.lock_state(sl, 102.0, atr)[0] == "WAITING" and tp.lock_state(sl, 99.7, atr)[0] == "ENTER_NOW"
+    assert tp.lock_state(sl, 99.0, atr)[0] == "PASSED" and tp.lock_state(sl, 98.0, atr)[0] == "MISSED"
+
+
+def test_lock_state_void_target_stale_and_zone_plans():
+    atr = 1.0
+    b = _locked("BUY")
+    assert tp.lock_state(b, 97.9, atr, close=97.9) == ("VOID", tp.lock_state(b, 97.9, atr, close=97.9)[1], True)
+    assert tp.lock_state(b, 104.1, atr)[0] == "TARGET1" and tp.lock_state(b, 95.5, atr, close=99.0)[0] == "STALE"
+    z = _locked("BUY", "EXTENDED")
+    z["trigger"] = None
+    assert tp.lock_state(z, 101.5, atr)[0] == "WAITING" and tp.lock_state(z, 99.5, atr)[0] == "ENTER_NOW"
+    assert tp.lock_state(z, 98.7, atr)[0] == "BELOW_ZONE" and not tp.lock_state(z, 98.7, atr)[2]
+    assert tp.lock_state({"side": "BUY"}, 1.0, 1.0)[2] is False                           # broken input keeps the lock, never raises
+
+
+def test_card_keeps_the_first_plan_when_the_fresh_plan_changes_status():
+    import trade_plan_ui as tpu
+    from unittest.mock import MagicMock
+    idx = pd.date_range("2026-11-30 09:15", periods=80, freq="3min")
+
+    def frame(last):
+        c = np.r_[np.full(60, 25800.0), np.linspace(25800, last, 20)]
+        return pd.DataFrame({"Open": c, "High": c + 6, "Low": c - 6, "Close": c, "ATR": 20.0, "EMA20": c - 3, "VWAP": c - 30}, index=idx)
+    st = MagicMock(); st.session_state = {}
+    st.columns = lambda n: [MagicMock() for _ in range(n)]
+    st.button = lambda *a, **k: False
+    an = {"signal_type": None, "signal_text": "NO TRADE", "resistance": 25850.0, "support": 25760.0}
+    tpu.render(st, "NIFTY", "3m", an, frame(25805.0))
+    lk1 = dict(st.session_state["_tp_lock_NIFTY_3m"])
+    first_buy = lk1.get("BUY", {}).get("plan", {}).get("entry")
+    first_sell = lk1.get("SELL", {}).get("plan", {}).get("entry")
+    assert first_buy is not None or first_sell is not None
+    tpu.render(st, "NIFTY", "3m", an, frame(25812.0))                                   # refresh with a slightly different market
+    lk2 = st.session_state["_tp_lock_NIFTY_3m"]
+    if first_buy is not None:
+        assert lk2["BUY"]["plan"]["entry"] == first_buy                                 # entry did not move
+    if first_sell is not None:
+        assert lk2["SELL"]["plan"]["entry"] == first_sell
+    st.session_state["tp_lock"] = False
+    st.session_state.pop("_tp_lock_NIFTY_3m")
+    tpu.render(st, "NIFTY", "3m", an, frame(25812.0))
+    assert "_tp_lock_NIFTY_3m" not in st.session_state                                  # switch OFF: nothing is locked

@@ -66,6 +66,41 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                 st.session_state[fkey] = fz
         else:
             plan = tpl.build_plan(data, timeframe, **kw)
+        fresh = plan
+        lock_info = {}
+        if st.session_state.get("tp_lock", True) and plan.get("available"):
+            lkey = f"_tp_lock_{selected}_{timeframe}"
+            try:
+                today_l = str(pd.Timestamp(data.index[-1]).date())
+            except Exception:
+                today_l = ""
+            lk = st.session_state.get(lkey) or {}
+            if lk.get("day") != today_l:
+                lk = {"day": today_l}
+            plan = dict(plan)
+            for key, label in (("buy", "BUY"), ("sell", "SELL")):
+                L = lk.get(label)
+                notice = None
+                if L:
+                    state, text, release = tpl.lock_state(L["plan"], price, plan["atr"], price)
+                    if release:
+                        notice = text
+                        lk.pop(label, None)
+                        L = None
+                if not L and fresh[key].get("entry") is not None:
+                    import datetime as _dtm
+                    L = {"plan": fresh[key], "at": _dtm.datetime.now().strftime("%H:%M:%S"), "price": price}
+                    lk[label] = L
+                if L:
+                    state, text, _r = tpl.lock_state(L["plan"], price, plan["atr"], price)
+                    plan[key] = L["plan"]
+                    f = fresh[key]
+                    differs = (f.get("entry") is not None and abs(f["entry"] - L["plan"]["entry"]) > 0.1 * plan["atr"]) or f.get("status") != L["plan"].get("status")
+                    lock_info[key] = {"state": state, "text": text, "at": L["at"], "price": L["price"], "notice": notice,
+                                      "market": (f"Market now says: {f.get('status', '').replace('_', ' ').title()}" + (f", entry {f['entry']:,.2f}" if f.get("entry") is not None else "")) if differs else None}
+                elif notice:
+                    lock_info[key] = {"state": None, "text": "", "at": "", "price": None, "notice": notice, "market": None}
+            st.session_state[lkey] = lk
         with st.expander("🧭 Trade plan: levels prepared before the signal", expanded=True):
             if not plan.get("available"):
                 st.caption(plan.get("reason", "Plan not available"))
@@ -78,7 +113,24 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
             for col, key, title in ((c1, "buy", "BUY plan"), (c2, "sell", "SELL plan")):
                 p = plan[key]
                 with col:
-                    st.markdown(f"**{title}**: {p['status'].replace('_', ' ').title()}")
+                    li = lock_info.get(key)
+                    if li and li.get("notice"):
+                        st.caption("Previous plan ended: " + li["notice"])
+                    if li and li.get("state"):
+                        st.markdown(f"**{title}** (locked at {li['at']}, price was {li['price']:,.2f})")
+                        (st.success if li["state"] == "ENTER_NOW" else st.warning if li["state"] in ("PASSED", "BELOW_ZONE") else st.info)(li["text"])
+                        if p.get("entry") is not None:
+                            t_ = p["targets"]
+                            st.markdown(f"**Entry {p['entry']:,.2f} | Stop {p['stop']:,.2f} | T1 {t_[0]:,.2f} · T2 {t_[1]:,.2f} · T3 {t_[2]:,.2f}**")
+                        if li.get("market"):
+                            st.caption(li["market"] + ". Your locked plan above does not change until it is entered, cancelled, missed or reset.")
+                        if st.button("Take the new levels now (reset this plan)", key=f"tp_reset_{selected}_{timeframe}_{key}"):
+                            _lk = st.session_state.get(f"_tp_lock_{selected}_{timeframe}") or {}
+                            _lk.pop(key.upper(), None)
+                            st.session_state[f"_tp_lock_{selected}_{timeframe}"] = _lk
+                            st.rerun()
+                    else:
+                        st.markdown(f"**{title}**: {p['status'].replace('_', ' ').title()}")
                     st.write(tpl.plan_text(p, atr, price))
                     if key.upper() in held_note:
                         nm, held, live_ = held_note[key.upper()]
@@ -172,6 +224,9 @@ def _option_section(st, selected, plan, price, live_quotes=None, live_debug=None
                     st.caption("No debug information yet.")
             for n in r["notes"]:
                 st.caption(n)
+            st.caption(f"Updated {_clock_text()}. Only the INDEX levels are locked. Every premium number moves with the market: 'Live now' at each refresh, and 'At plan entry', stop and targets "
+                       "are re-worked at each refresh from the locked index levels, the live premium and the time left to expiry.")
+            _buy_now_table(st, opl, u, side, p, price, kw, expiry, live_quotes, r)
             if lq:
                 miss = [x["strike"] for x in r["rows"] if not x.get("live_premium")]
                 if miss:
@@ -186,3 +241,42 @@ def _option_section(st, selected, plan, price, live_quotes=None, live_debug=None
             else:
                 st.caption("'Live now' is the Upstox quote of that strike right now. 'At plan entry' is the premium expected when the index reaches the plan entry.")
             st.caption("Rule: exit when the INDEX hits its stop, even if the premium stop is not reached yet. The premium stop shown is only where the premium is expected to be then.")
+
+
+def _clock_text():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%H:%M:%S IST")
+
+
+def _buy_now_table(st, opl, u, side, p, price, kw, expiry, live_quotes, r_plan):
+    """'If you buy NOW': the same locked index stop / targets, but measured from the CURRENT index price and the live premium.
+    Shown only while the index is between the stop and T1 (otherwise buying now makes no sense for this plan)."""
+    try:
+        sg = 1.0 if side == "BUY" else -1.0
+        if not (sg * (price - p["stop"]) > 0 and sg * (p["targets"][0] - price) > 0):
+            return
+        r0 = opl.option_plan(u, side, price, price, p["stop"], p["targets"], expiry=expiry, **kw)
+        if not r0.get("available"):
+            return
+        lq0 = {}
+        if callable(live_quotes):
+            try:
+                lq0 = live_quotes(u, side, r0["strikes"]) or {}
+            except Exception:
+                lq0 = {}
+        if lq0:
+            first = next(iter(lq0.values()))
+            r1 = opl.option_plan(u, side, price, price, p["stop"], p["targets"], expiry=first.get("expiry") or expiry, lot=first.get("lot") or None,
+                                 live={k: v["ltp"] for k, v in lq0.items()}, **kw)
+            if r1.get("available"):
+                r0 = r1
+        st.markdown(f"**If you buy NOW (index {price:,.2f}):** same locked index stop {p['stop']:,.2f} and targets, premiums measured from the live price"
+                    + ("" if r0.get("used_live") else " (model estimate: no live quote)"))
+        st.dataframe(pd.DataFrame([{"Strike": f"{x['strike']} {x['type']} ({x['label']})", "Buy at (now)": x["premium"], "Stop at": x["stop_premium"],
+                                    "T1": x["t1"], "T2": x["t2"], "T3": x["t3"], "Loss % at stop": x["stop_loss_pct"], "T1 reward : risk": x["rr_t1"],
+                                    "Risk / lot Rs": x["risk_per_lot"], "Risk total Rs": x["risk_total"]} for x in r0["rows"]]),
+                     use_container_width=True, hide_index=True)
+        if abs(price - p["entry"]) > 0.1 * 1.0:
+            st.caption(f"The plan entry is {p['entry']:,.2f}. If the plan state above says WAITING, this table is only for reference: the plan wants you to wait for that level.")
+    except Exception:
+        pass
