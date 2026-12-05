@@ -93,7 +93,7 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                         L = None
                 if not L and fresh[key].get("entry") is not None:
                     import datetime as _dtm
-                    L = {"plan": fresh[key], "at": _dtm.datetime.now().strftime("%H:%M:%S"), "price": price,
+                    L = {"plan": fresh[key], "at": _dtm.datetime.now(_dtm.timezone(_dtm.timedelta(hours=5, minutes=30))).strftime("%H:%M:%S") + " IST", "price": price,
                          "d0": abs(price - fresh[key]["entry"]) / plan["atr"], "triggered": False}
                     lk[label] = L
                 if L:
