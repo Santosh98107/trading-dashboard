@@ -82,17 +82,22 @@ def render(st, selected, timeframe, analysis, data, load_journal=None, log_error
                 L = lk.get(label)
                 notice = None
                 if L:
-                    state, text, release = tpl.lock_state(L["plan"], price, plan["atr"], price)
+                    _sg = 1.0 if label == "BUY" else -1.0
+                    if _sg * (price - L["plan"]["entry"]) >= 0 or (L["plan"].get("zone") and L["plan"].get("status") != "WAITING"
+                                                                     and L["plan"]["zone"]["low"] - 0.1 * plan["atr"] <= price <= L["plan"]["zone"]["high"] + 0.1 * plan["atr"]):
+                        L["triggered"] = True                  # the entry has been reached since locking: from now on the stop can cancel the plan
+                    state, text, release = tpl.lock_state(L["plan"], price, plan["atr"], price, d0=L.get("d0", 0.0), triggered=L.get("triggered", False))
                     if release:
                         notice = text
                         lk.pop(label, None)
                         L = None
                 if not L and fresh[key].get("entry") is not None:
                     import datetime as _dtm
-                    L = {"plan": fresh[key], "at": _dtm.datetime.now().strftime("%H:%M:%S"), "price": price}
+                    L = {"plan": fresh[key], "at": _dtm.datetime.now().strftime("%H:%M:%S"), "price": price,
+                         "d0": abs(price - fresh[key]["entry"]) / plan["atr"], "triggered": False}
                     lk[label] = L
                 if L:
-                    state, text, _r = tpl.lock_state(L["plan"], price, plan["atr"], price)
+                    state, text, _r = tpl.lock_state(L["plan"], price, plan["atr"], price, d0=L.get("d0", 0.0), triggered=L.get("triggered", False))
                     plan[key] = L["plan"]
                     f = fresh[key]
                     differs = (f.get("entry") is not None and abs(f["entry"] - L["plan"]["entry"]) > 0.1 * plan["atr"]) or f.get("status") != L["plan"].get("status")

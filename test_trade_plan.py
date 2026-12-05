@@ -242,7 +242,8 @@ def test_lock_state_waiting_enter_passed_missed_for_buy_and_sell():
 def test_lock_state_void_target_stale_and_zone_plans():
     atr = 1.0
     b = _locked("BUY")
-    assert tp.lock_state(b, 97.9, atr, close=97.9) == ("VOID", tp.lock_state(b, 97.9, atr, close=97.9)[1], True)
+    assert tp.lock_state(b, 97.9, atr, close=97.9, triggered=True)[0::2] == ("VOID", True)
+    assert tp.lock_state(b, 97.9, atr, close=97.9)[0] != "VOID"                          # before the entry was reached, price below the stop is normal
     assert tp.lock_state(b, 104.1, atr)[0] == "TARGET1" and tp.lock_state(b, 95.5, atr, close=99.0)[0] == "STALE"
     z = _locked("BUY", "EXTENDED")
     z["trigger"] = None
@@ -278,3 +279,37 @@ def test_card_keeps_the_first_plan_when_the_fresh_plan_changes_status():
     st.session_state.pop("_tp_lock_NIFTY_3m")
     tpu.render(st, "NIFTY", "3m", an, frame(25812.0))
     assert "_tp_lock_NIFTY_3m" not in st.session_state                                  # switch OFF: nothing is locked
+
+
+def test_breakout_plan_whose_trigger_is_4_atr_away_is_not_cancelled_or_relocked_in_a_loop():
+    # the real screenshot case: BUY above 25750.25, stop 25725.16, price 25698.90, ATR 12.55 (stop sits between price and trigger)
+    plan = {"side": "BUY", "status": "WAITING", "trigger": 25750.25, "entry": 25750.25, "stop": 25725.16, "targets": [25800.44, 25825.53, 25850.63], "zone": None}
+    d0 = (25750.25 - 25698.90) / 12.55
+    st_, text, release = tp.lock_state(plan, 25698.90, 12.55, 25698.90, d0=d0, triggered=False)
+    assert st_ == "WAITING" and release is False
+    assert tp.lock_state(plan, 25690.0, 12.55, 25690.0, d0=d0)[2] is False                      # a little lower: still waiting
+    assert tp.lock_state(plan, 25650.0, 12.55, 25650.0, d0=d0)[2] is True                       # far lower than when locked: stale
+    st2, _t, rel2 = tp.lock_state(plan, 25724.0, 12.55, 25724.0, d0=d0, triggered=True)
+    assert st2 == "VOID" and rel2                                                                  # entered, then fell back through the stop
+
+
+def test_card_does_not_end_and_relock_a_far_breakout_plan_on_every_refresh():
+    import trade_plan_ui as tpu
+    from unittest.mock import MagicMock
+    idx = pd.date_range("2026-12-04 09:15", periods=80, freq="3min")
+    c = np.r_[np.full(60, 25720.0), np.linspace(25720, 25699, 20)]
+    d = pd.DataFrame({"Open": c, "High": c + 6, "Low": c - 6, "Close": c, "ATR": 12.55, "EMA20": 25723.0, "VWAP": 25506.0}, index=idx)
+    st = MagicMock(); st.session_state = {}
+    st.columns = lambda n: [MagicMock() for _ in range(n)]
+    st.button = lambda *a, **k: False
+    an = {"signal_type": None, "signal_text": "NO TRADE", "resistance": 25749.0, "support": 25670.7}
+    tpu.render(st, "NIFTY", "3m", an, d)
+    first = dict(st.session_state["_tp_lock_NIFTY_3m"])
+    st.caption.reset_mock()
+    for _ in range(3):
+        tpu.render(st, "NIFTY", "3m", an, d)
+    now = st.session_state["_tp_lock_NIFTY_3m"]
+    for side in ("BUY", "SELL"):
+        if side in first:
+            assert now[side]["at"] == first[side]["at"]                                         # the very same lock, never re-taken
+    assert not any("Previous plan ended" in str(c.args[0]) for c in st.caption.call_args_list if c.args)

@@ -291,25 +291,27 @@ def flip_alerts(open_rows, symbol, signal_text):
     return out
 
 
-def lock_state(plan, price, atr, close=None):
+def lock_state(plan, price, atr, close=None, d0=0.0, triggered=False):
     """State of a LOCKED plan against the live price. Returns (state, text, release).
     state: WAITING / ENTER_NOW / PASSED / BELOW_ZONE / VOID / TARGET1 / MISSED / STALE. release=True means the lock should be dropped and a fresh plan taken.
+    d0: distance to the entry (in ATR) when the plan was locked, so a plan that starts far from price is not called stale at once.
+    triggered: the price has reached the entry at least once since locking. A stop can only cancel a plan after that: before the entry, price
+    often sits on the far side of the stop (a breakout stop lies between the price and the trigger), which is normal.
     Pure and never raises (on any problem: WAITING, keep the lock)."""
     try:
         side = plan["side"]
         s = 1.0 if side == "BUY" else -1.0
         entry, stop, t1 = float(plan["entry"]), float(plan["stop"]), float(plan["targets"][0])
         close = float(close) if close is not None else float(price)
-        if s * (close - stop) < 0:
+        away = max(LOCK_AWAY_ATR, float(d0) + 2.0)
+        if triggered and s * (close - stop) < 0:
             return "VOID", f"Plan cancelled: price closed beyond the stop {stop:,.2f}. A new plan has been taken.", True
         if s * (price - t1) >= 0:
             return "TARGET1", f"Target 1 {t1:,.2f} was reached. This plan is finished; a new plan has been taken.", True
-        if s * (price - entry) > LOCK_AWAY_ATR * atr:
-            return "STALE", f"Price ran more than {LOCK_AWAY_ATR:.0f} ATR beyond the old entry {entry:,.2f}. That plan is stale; a new plan has been taken.", True
         if plan.get("status") == "WAITING" and plan.get("trigger") is not None:
             d = s * (price - float(plan["trigger"])) / atr
-            if d < -LOCK_AWAY_ATR:
-                return "STALE", f"Price moved more than {LOCK_AWAY_ATR:.0f} ATR away from the trigger {plan['trigger']:,.2f}. A new plan has been taken.", True
+            if d < -away:
+                return "STALE", f"Price moved more than {away:.0f} ATR away from the trigger {plan['trigger']:,.2f}. A new plan has been taken.", True
             if d < 0:
                 return "WAITING", f"Waiting: {abs(d):.1f} ATR to the trigger. Enter only when price {'rises above' if s > 0 else 'falls below'} {plan['trigger']:,.2f}.", False
             if d <= 0.5:
@@ -317,6 +319,8 @@ def lock_state(plan, price, atr, close=None):
             if d <= LOCK_MISS_ATR:
                 return "PASSED", f"Trigger crossed {d:.1f} ATR ago. Entering now is a small chase: the stop is farther than planned. Better to wait for a pullback.", False
             return "MISSED", f"Entry missed: price is {d:.1f} ATR beyond the trigger. Skip it; a new plan has been taken.", True
+        if s * (price - entry) > away * atr:
+            return "STALE", f"Price ran more than {away:.0f} ATR beyond the old entry {entry:,.2f}. That plan is stale; a new plan has been taken.", True
         z = plan.get("zone")
         if z:
             if z["low"] - 0.1 * atr <= price <= z["high"] + 0.1 * atr:
