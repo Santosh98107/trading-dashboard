@@ -4,7 +4,7 @@ import re
 import pandas as pd
 
 COLUMNS = ["Time", "Symbol", "TF", "Candle", "Lean", "Gate", "NBlockers", "Text", "Price", "ATR", "Fwd12", "MFE", "MAE", "Result", "RealR", "RealRes",
-           "OptKey", "OptLabel", "OptEntry", "OptSL", "OptT1", "OptExp", "OptR", "OptRes"]
+           "OptKey", "OptLabel", "OptEntry", "OptSL", "OptT1", "OptExp", "OptR", "OptRes", "OptBid", "OptAsk"]
 MAX_ROWS = 6000
 
 # (gate name, regex, depends on EMA20 / EMA lines?)
@@ -38,7 +38,7 @@ def _opt_fields(opt):
     """Option contract the blocked signal would have bought (premium paper simulation). Empty when not logged in to Upstox."""
     o = opt or {}
     return {"OptKey": o.get("key", ""), "OptLabel": o.get("label", ""), "OptEntry": o.get("entry"), "OptSL": o.get("sl"), "OptT1": o.get("t1"),
-            "OptExp": str(o.get("expiry", "") or ""), "OptR": None, "OptRes": ""}
+            "OptExp": str(o.get("expiry", "") or ""), "OptR": None, "OptRes": "", "OptBid": o.get("bid"), "OptAsk": o.get("ask")}
 
 
 def rows_for(symbol, tf, candle, lean, reasons, now, price=None, atr=None, opt=None):
@@ -255,10 +255,12 @@ def resolve_option(df, frames, symbol, tf, horizon=12, today=None):
         return df, 0
 
 
-def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0):
+def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0, opt_fee_pct=0.35):
     """Per row: result in R AFTER costs.
     Index basis: 1R = the real stop distance; cost_bps per leg (entry + exit) of price; stop_slip_atr extra slippage (ATR) when the stop is hit.
     Premium basis (rows that carry a real option contract): 1R = entry premium - stop premium; opt_cost_pct per leg of the premium; opt_stop_slip_pct extra slippage when the stop is hit.
+    Real spread: when the contract's bid and ask were logged (and look sane), the cost is the real bid-ask spread (buy at ask, sell at bid, relative to the LTP path)
+    plus opt_fee_pct per leg for brokerage / STT / charges; otherwise the flat opt_cost_pct per leg is used (it includes an assumed spread).
     mode: 'index' = index only, 'premium' = premium only (others NaN), 'auto' = premium where a contract was logged, else index."""
     try:
         price = pd.to_numeric(df["Price"], errors="coerce")
@@ -274,7 +276,11 @@ def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, op
         sl = pd.to_numeric(df["OptSL"], errors="coerce")
         r1 = (entry - sl).where((entry - sl) > 0)
         og = pd.to_numeric(df["OptR"], errors="coerce")
-        o_cost = 2.0 * entry * float(opt_cost_pct) / 100.0 / r1
+        nan = pd.Series(float("nan"), index=df.index)
+        bid = pd.to_numeric(df["OptBid"], errors="coerce") if "OptBid" in df.columns else nan
+        ask = pd.to_numeric(df["OptAsk"], errors="coerce") if "OptAsk" in df.columns else nan
+        real_sp = (bid > 0) & (ask >= bid) & ((ask - bid) <= 0.25 * entry)          # a 25%+ wide quote is not a usable fill price
+        o_cost = (2.0 * entry * float(opt_cost_pct) / 100.0).where(~real_sp, (ask - bid) + 2.0 * entry * float(opt_fee_pct) / 100.0) / r1
         o_slip = (df["OptRes"].astype(str) == "STOP").astype(float) * entry * float(opt_stop_slip_pct) / 100.0 / r1
         opt_net = og - o_cost - o_slip
         if mode == "premium":
@@ -284,7 +290,7 @@ def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, op
         return pd.Series(float("nan"), index=getattr(df, "index", None))
 
 
-def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0):
+def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0, opt_fee_pct=0.35):
     """Per gate: resolved blocks, average follow-through, worked / failed share, and the same for blocks where that gate was the ONLY blocker."""
     cols = ["Gate", "Resolved", "Avg move (ATR)", "Worked %", "Failed %", "Only-blocker resolved", "Only-blocker avg move", "Only-blocker worked %", "Read"]
     net_cols = ["Net basis", "Net R per trade", "Net win %", "Only-blocker net R", "Net read"]
@@ -306,7 +312,7 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
             for _c, _dflt in (("RealR", None), ("RealRes", "")):
                 if _c not in d.columns:
                     d[_c] = _dflt
-            d["NetR"] = net_r(d, cost_bps, stop_slip_atr, mode, opt_cost_pct, opt_stop_slip_pct)
+            d["NetR"] = net_r(d, cost_bps, stop_slip_atr, mode, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
             d["_prem"] = pd.to_numeric(d["OptR"], errors="coerce").notna() if "OptR" in d.columns else False
         rows = []
         for gate, g in d.groupby("Gate"):
