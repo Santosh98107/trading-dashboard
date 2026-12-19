@@ -301,7 +301,7 @@ def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, op
 
 
 def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0, opt_fee_pct=0.35,
-                    method="simple", independent=False):
+                    method="simple", independent=False, exact=None, sig=None):
     """Per gate: resolved blocks, average follow-through, worked / failed share, and the same for blocks where that gate was the ONLY blocker."""
     cols = ["Gate", "Resolved", "Avg move (ATR)", "Worked %", "Failed %", "Only-blocker resolved", "Only-blocker avg move", "Only-blocker worked %", "Read"]
     net_cols = ["Net basis", "Net trades", "Net R per trade", "Net win %", "Only-blocker net R", "Net read"]
@@ -329,7 +329,7 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
                     d[_c] = _dflt
             if method == "real":
                 import trade_sim as _ts
-                d["NetR"], d["_prem"], d["_exit"] = _ts.net_full(d, mode, cost_bps, stop_slip_atr, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
+                d["NetR"], d["_prem"], d["_exit"] = _ts.net_full(d, mode, cost_bps, stop_slip_atr, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct, exact, sig)
             else:
                 d["NetR"] = net_r(d, cost_bps, stop_slip_atr, mode, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
                 d["_prem"] = pd.to_numeric(d["OptR"], errors="coerce").notna() if "OptR" in d.columns else False
