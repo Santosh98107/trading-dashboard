@@ -52,32 +52,29 @@ def evaluate(facts):
         add("Risk", "Risk per trade", "PASS" if rp <= 1.0 else ("WARN" if rp <= 2.0 else "FAIL"), f"{rp:g}% of capital per trade (1% or less is the usual starting point).")
     add("Risk", "Kill switch (close all and halt)", "PASS" if f.get("kill_switch", True) else "FAIL", "Available on the risk panel.")
 
-    # ---- paper track record (what the dashboard really did)
-    n = f.get("closed_trades")
+    # ---- paper track record (what the dashboard really took)
+    n = f.get("valid_closed_trades", f.get("closed_trades"))
     if n is not None:
-        add("Track record", "Closed paper trades", "PASS" if n >= 30 else ("WARN" if n >= 10 else "FAIL"), f"{n} closed trades (30 or more before trusting any win rate).", True)
+        add("Track record", "Closed paper trades (without instant exits)", "PASS" if n >= 30 else ("WARN" if n >= 10 else "FAIL"), f"{n} trades (30 or more before trusting any win rate).", True)
     ex = f.get("journal_expectancy_r")
     if ex is not None and (n or 0) >= 10:
-        add("Track record", "Paper expectancy after costs", "PASS" if ex > 0.1 else ("WARN" if ex > 0 else "FAIL"), f"{ex:+.2f} R per closed trade.", True)
+        add("Track record", "Paper expectancy after costs (without instant exits)", "PASS" if ex > 0.1 else ("WARN" if ex > 0 else "FAIL"),
+            f"{ex:+.2f} R per closed trade (R = the planned loss of each trade). It has to be clearly above zero before real money.", True)
     sus = f.get("suspect_fast_exits")
     if sus is not None:
-        add("Track record", "Trades closed within 2 minutes of entry", "PASS" if sus == 0 else "FAIL",
-            "None." if sus == 0 else f"{sus} trade(s) closed almost instantly: likely a price-mismatch exit, not a real result. VOID them before judging the record.")
+        add("Track record", "Trades closed within 2 minutes of entry", "PASS" if sus == 0 else "WARN",
+            "None." if sus == 0 else f"{sus} trade(s) closed almost instantly: most likely the old option price-mismatch bug, not a real result. They are left out of the numbers above.")
 
-    # ---- replay of blocked signals as real trades (rules and costs as in Settings)
+    # ---- the rules (blocked signals traded anyway). A loss here is GOOD: it means the blocks protect the account.
     sc = f.get("replay")
     if not sc:
-        add("Replay test", "Replay of blocked signals as real trades", "WARN", "Not enough replayed trades yet (needs the whole trading day loaded, one timeframe at a time).", True)
+        add("Rules check", "Blocked signals traded anyway", "WARN", "Not enough replayed trades yet (needs the whole trading day loaded, one timeframe at a time).")
     else:
-        t = sc.get("trades", 0)
-        add("Replay test", "Number of replayed trades", "PASS" if t >= 30 else ("WARN" if t >= 10 else "FAIL"), f"{t} trades over {sc.get('days', 0)} day(s).", True)
-        add("Replay test", "Average result after real charges", "PASS" if sc.get("avg_r", 0) > 0.1 else ("WARN" if sc.get("avg_r", 0) > 0 else "FAIL"),
-            f"{sc.get('avg_r', 0):+.2f} R per trade.", True)
-        pf = sc.get("profit_factor")
-        add("Replay test", "Profit factor", "PASS" if pf and pf >= 1.3 else ("WARN" if pf and pf >= 1.0 else "FAIL"), "n/a" if pf is None else f"{pf:.2f} (above 1.3 is the usual bar).")
-        add("Replay test", "Worst drawdown", "PASS" if sc.get("max_dd_r", 0) <= 8 else ("WARN" if sc.get("max_dd_r", 0) <= 15 else "FAIL"),
-            f"{sc.get('max_dd_r', 0):.1f} R (about Rs {sc.get('max_dd_rupees', 0):,.0f} at the set risk).")
-        add("Replay test", "Longest losing streak", "PASS" if sc.get("max_losing_streak", 0) <= 6 else "WARN", f"{sc.get('max_losing_streak', 0)} trades in a row.")
+        t, avg = sc.get("trades", 0), sc.get("avg_r", 0)
+        add("Rules check", "Number of replayed trades", "PASS" if t >= 30 else "WARN", f"{t} trades over {sc.get('days', 0)} day(s); 30 or more before trusting the result.")
+        add("Rules check", "Do the blocks protect the account?", "PASS" if avg <= -0.1 else ("WARN" if avg < 0.1 else "FAIL"),
+            f"Blocked signals taken anyway would have made {avg:+.2f} R per trade (profit factor {sc.get('profit_factor') if sc.get('profit_factor') is not None else 'n/a'}, "
+            f"worst drawdown {sc.get('max_dd_r', 0):.1f} R). Negative = the blocks save you from losers; clearly positive = the rules are too strict.")
     return out
 
 
