@@ -4,7 +4,8 @@ import re
 import pandas as pd
 
 COLUMNS = ["Time", "Symbol", "TF", "Candle", "Lean", "Gate", "NBlockers", "Text", "Price", "ATR", "Fwd12", "MFE", "MAE", "Result", "RealR", "RealRes",
-           "OptKey", "OptLabel", "OptEntry", "OptSL", "OptT1", "OptExp", "OptR", "OptRes", "OptBid", "OptAsk"]
+           "OptKey", "OptLabel", "OptEntry", "OptSL", "OptT1", "OptExp", "OptR", "OptRes", "OptBid", "OptAsk",
+           "FullR", "FullRes", "FullExit", "FullStopFrac", "OptT2", "OptT3", "OptFullR", "OptFullRes", "OptFullExit", "OptStopFrac"]
 MAX_ROWS = 6000
 
 # (gate name, regex, depends on EMA20 / EMA lines?)
@@ -38,7 +39,9 @@ def _opt_fields(opt):
     """Option contract the blocked signal would have bought (premium paper simulation). Empty when not logged in to Upstox."""
     o = opt or {}
     return {"OptKey": o.get("key", ""), "OptLabel": o.get("label", ""), "OptEntry": o.get("entry"), "OptSL": o.get("sl"), "OptT1": o.get("t1"),
-            "OptExp": str(o.get("expiry", "") or ""), "OptR": None, "OptRes": "", "OptBid": o.get("bid"), "OptAsk": o.get("ask")}
+            "OptExp": str(o.get("expiry", "") or ""), "OptR": None, "OptRes": "", "OptBid": o.get("bid"), "OptAsk": o.get("ask"),
+            "FullR": None, "FullRes": "", "FullExit": "", "FullStopFrac": None, "OptT2": o.get("t2"), "OptT3": o.get("t3"),
+            "OptFullR": None, "OptFullRes": "", "OptFullExit": "", "OptStopFrac": None}
 
 
 def rows_for(symbol, tf, candle, lean, reasons, now, price=None, atr=None, opt=None):
@@ -205,7 +208,8 @@ def pending_option_keys(df, symbol, tf, limit=6):
             return []
         d = df[(df["Symbol"].astype(str) == str(symbol)) & (df["TF"].astype(str) == str(tf))]
         d = d[d["OptKey"].map(_txt) != ""]
-        d = d[d["OptRes"].map(_txt) == ""]
+        _full_pending = (d["OptFullRes"].map(_txt) == "") if "OptFullRes" in d.columns else False
+        d = d[(d["OptRes"].map(_txt) == "") | _full_pending]
         keys = list(dict.fromkeys(d.sort_values("Candle", ascending=False)["OptKey"].map(_txt)))
         return keys[:limit]
     except Exception:
@@ -296,10 +300,11 @@ def net_r(df, cost_bps=2.0, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, op
         return pd.Series(float("nan"), index=getattr(df, "index", None))
 
 
-def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0, opt_fee_pct=0.35):
+def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto", opt_cost_pct=1.0, opt_stop_slip_pct=1.0, opt_fee_pct=0.35,
+                    method="simple", independent=False):
     """Per gate: resolved blocks, average follow-through, worked / failed share, and the same for blocks where that gate was the ONLY blocker."""
     cols = ["Gate", "Resolved", "Avg move (ATR)", "Worked %", "Failed %", "Only-blocker resolved", "Only-blocker avg move", "Only-blocker worked %", "Read"]
-    net_cols = ["Net basis", "Net R per trade", "Net win %", "Only-blocker net R", "Net read"]
+    net_cols = ["Net basis", "Net trades", "Net R per trade", "Net win %", "Only-blocker net R", "Net read"]
     if cost_bps is not None:
         cols = cols + net_cols
     try:
@@ -309,6 +314,10 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
         _ok = df["Result"].astype(str).isin(["WORKED", "FAILED", "NEITHER"])
         if _has_opt and cost_bps is not None:
             _ok = _ok | pd.to_numeric(df["OptR"], errors="coerce").notna()
+        if cost_bps is not None and method == "real":
+            for _c in ("FullR", "OptFullR"):
+                if _c in df.columns:
+                    _ok = _ok | pd.to_numeric(df[_c], errors="coerce").notna()
         d = df[_ok].copy()
         if d.empty:
             return pd.DataFrame(columns=cols)
@@ -318,8 +327,12 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
             for _c, _dflt in (("RealR", None), ("RealRes", "")):
                 if _c not in d.columns:
                     d[_c] = _dflt
-            d["NetR"] = net_r(d, cost_bps, stop_slip_atr, mode, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
-            d["_prem"] = pd.to_numeric(d["OptR"], errors="coerce").notna() if "OptR" in d.columns else False
+            if method == "real":
+                import trade_sim as _ts
+                d["NetR"], d["_prem"], d["_exit"] = _ts.net_full(d, mode, cost_bps, stop_slip_atr, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
+            else:
+                d["NetR"] = net_r(d, cost_bps, stop_slip_atr, mode, opt_cost_pct, opt_stop_slip_pct, opt_fee_pct)
+                d["_prem"] = pd.to_numeric(d["OptR"], errors="coerce").notna() if "OptR" in d.columns else False
         rows = []
         for gate, g in d.groupby("Gate"):
             o = g[g["NBlockers"] == 1]
@@ -339,12 +352,17 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
                    "Only-blocker resolved": int(len(o)), "Only-blocker avg move": round(float(o["Fwd12"].mean()), 2) if len(o) else None,
                    "Only-blocker worked %": round((o["Result"] == "WORKED").mean() * 100, 1) if len(o) else None, "Read": read}
             if cost_bps is not None:
-                gn, on = g["NetR"].dropna(), o["NetR"].dropna()
-                npm = int(g.loc[g["NetR"].notna(), "_prem"].sum())
+                gsel = g[g["NetR"].notna()]
+                if method == "real" and independent and not gsel.empty:
+                    import trade_sim as _ts
+                    gsel = _ts.pick_independent(gsel)                        # one position at a time: overlapping blocks are not separate trades
+                gn = gsel["NetR"]
+                on = gsel[gsel["NBlockers"] == 1]["NetR"]
+                npm = int(gsel["_prem"].sum())
                 basis = f"Premium {npm} / Index {len(gn) - npm}" if mode != "index" else f"Index {len(gn)}"
                 un = on if len(on) >= min_n else gn
                 if gn.empty:
-                    row.update({"Net basis": "-", "Net R per trade": None, "Net win %": None, "Only-blocker net R": None, "Net read": "Not simulated yet (needs the candles loaded)"})
+                    row.update({"Net basis": "-", "Net trades": 0, "Net R per trade": None, "Net win %": None, "Only-blocker net R": None, "Net read": "Not simulated yet (needs the candles loaded)"})
                 else:
                     ua2 = float(un.mean())
                     if len(un) < min_n:
@@ -355,7 +373,7 @@ def forward_summary(df, min_n=20, cost_bps=None, stop_slip_atr=0.0, mode="auto",
                         nread = "Loses after costs: this block helped"
                     else:
                         nread = "About break-even after costs"
-                    row.update({"Net basis": basis, "Net R per trade": round(float(gn.mean()), 2), "Net win %": round(float((gn > 0).mean() * 100), 1),
+                    row.update({"Net basis": basis, "Net trades": int(len(gn)), "Net R per trade": round(float(gn.mean()), 2), "Net win %": round(float((gn > 0).mean() * 100), 1),
                                 "Only-blocker net R": round(float(on.mean()), 2) if len(on) else None, "Net read": nread})
             rows.append(row)
         return pd.DataFrame(rows).sort_values("Resolved", ascending=False).reset_index(drop=True)[cols]
